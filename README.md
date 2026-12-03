@@ -14,3 +14,16 @@ Q8A was discontinued from 2023 onward (structural missingness) and also exhibits
 
 ## Note on data access
 ECB/EC SAFE microdata are not redistributed here. The repository is structured so that authorised users can plug in the SAFE extract locally and reproduce the full pipeline.
+
+## How to run Model I (post-thesis revisions)
+Changes relative to the thesis are documented in `docs/Changes_vs_thesis.docx`.
+
+1. Fill in the paths in Block 0 of `Catboost_Model_I.R` and run it from the repository root.
+2. Run it twice, setting `FEATURE_SET <- "full"` and then `FEATURE_SET <- "common"`:
+   - `full`: all questions; imputes Q8A in the waves where it was asked (DK/NA, discouraged firms).
+   - `common`: only questions comparable before and after Q8A was discontinued; imputes the post-2022 waves.
+   Output files get the suffix `_full` / `_common` automatically.
+3. Review the question availability table written by each run and record decisions in `docs/question_mapping.csv` (`variable,status,note`, with status `identical` / `recode` / `drop`).
+4. Run `Combine_Models.R` to build the final dataset (`q8a_source` = observed / imputed_full / imputed_common) and the cross-model comparison on the holdout waves.
+
+To reproduce the thesis: `FEATURE_SET <- "legacy"`, `USE_TIME_FEATURES <- TRUE`, `CLASS_WEIGHT_MODE <- "legacy"`.
