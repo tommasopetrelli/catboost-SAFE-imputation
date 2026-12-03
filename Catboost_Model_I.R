@@ -30,6 +30,13 @@
 #       imputation draw: expected top-bracket share, expected top-bin
 #       underprediction, expected big-mistake and flip rates, top-bracket
 #       discrimination (AUC); argmax versions kept.
+#   A1  Two models via FEATURE_SET: "full" (all screened questions; imputes
+#       in-window DK/NA, waves with Q8A asked) and "common" (only questions asked
+#       identically before and after Q8A was discontinued; imputes post-2022
+#       waves). Question availability table + optional manual mapping file.
+#   B1  Time indices (wave_agg, wave, orig_wave) removed from predictors.
+#   A2  Outputs suffixed by model; holdout probabilities exported for the
+#       cross-model comparison in Combine_Models.R.
 ################################################################################
 
 library(ggplot2)
@@ -71,6 +78,50 @@ n_cores <- max(1L, detectCores())
 CLASS_WEIGHT_MODE <- "none"
 stopifnot(CLASS_WEIGHT_MODE %in% c("none", "corrected", "legacy"))
 
+# Feature set / model (change A1)
+#   "full"   : all screened questions. Imputes Q8A only in waves where Q8A was
+#              asked (item nonresponse DK/NA and discouraged firms).
+#   "common" : only questions available (and comparable) after Q8A was
+#              discontinued. Imputes Q8A only in the post-Q8A waves.
+#   "legacy" : thesis setting — all questions, imputes every missing Q8A.
+# Run the script once with "full" and once with "common", then Combine_Models.R.
+FEATURE_SET <- "full"
+stopifnot(FEATURE_SET %in% c("full", "common", "legacy"))
+
+# Time indices as predictors (change B1). FALSE = removed (default).
+# TRUE reproduces the thesis (trees cannot extrapolate beyond the last
+# training wave, so all later waves get the last wave's effect).
+USE_TIME_FEATURES <- FALSE
+
+# Question mapping (change A1). CSV with columns: variable, status, note.
+#   status = "identical" | "recode" | "drop". Rows here override the automatic
+#   suggestion; variables not listed get the automatic suggestion.
+#   Recodes themselves are written in harmonise_common() (Block 1).
+path_question_map      <- "docs/question_mapping.csv"
+path_out_question_auto <- ""   # automatic availability table (written every run)
+path_out_features      <- ""   # final list of predictors used by the model
+path_out_holdout_probs <- ""   # holdout probabilities, for Combine_Models.R
+
+# Output paths get the model suffix (_full / _common / _legacy) automatically,
+# so the two runs do not overwrite each other.
+suffix_path <- function(p, tag = FEATURE_SET) {
+  if (is.null(p) || !nzchar(p)) return(p)
+  ext <- tools::file_ext(p)
+  if (nzchar(ext)) sub(paste0("\\.", ext, "$"), paste0("_", tag, ".", ext), p)
+  else paste0(p, "_", tag)
+}
+for (nm in c("path_out_data", "path_out_dist", "path_out_tvd",
+             "path_out_metrics_csv", "path_out_metrics_tex", "path_out_heatmap",
+             "path_out_question_auto", "path_out_features", "path_out_holdout_probs")) {
+  assign(nm, suffix_path(get(nm)))
+}
+safe_write <- function(fun, x, path) {
+  if (is.null(path) || !nzchar(path)) return(invisible(NULL))
+  fun(x, path)
+}
+
+TIME_VARS <- c("wave_agg", "wave", "orig_wave")
+
 BIN_LEVELS <- c("1", "2", "5", "6", "4")
 
 MIDPOINTS_MAP <- c(
@@ -96,6 +147,65 @@ coerce_wave_to_int <- function(x) {
   s <- as.character(x)
   if (all(grepl("^\\s*-?\\d+\\s*$", na.omit(s)))) return(as.integer(s))
   as.integer(as.numeric(s))
+}
+
+# --- Change A1: question availability before / after Q8A was discontinued -------
+# For each candidate predictor:
+#   nonmiss_pre            share of non-missing answers in waves with Q8A asked
+#   nonmiss_post           same, in the waves after Q8A was discontinued
+#   min_nonmiss_post_wave  lowest share across post waves (0 = absent in some wave)
+#   new_levels_post        answer categories seen only after (wording/coding change?)
+# Suggested status:
+#   drop       never answered, or absent in at least one post wave
+#   identical  answered in all post waves (PROVISIONAL: verify against the
+#              questionnaires; see note for large response-rate changes)
+question_availability <- function(data, vars, last_q8a_wave) {
+  pre  <- data$wave_agg <= last_q8a_wave
+  post <- data$wave_agg >  last_q8a_wave
+  post_waves <- sort(unique(data$wave_agg[post]))
+  bind_rows(lapply(vars, function(v) {
+    x  <- data[[v]]
+    nm_pre  <- mean(!is.na(x[pre]))
+    nm_post <- if (any(post)) mean(!is.na(x[post])) else NA_real_
+    min_w   <- if (any(post)) min(sapply(post_waves, function(w) mean(!is.na(x[data$wave_agg == w])))) else NA_real_
+    new_lv  <- if (is.factor(x) && any(post)) {
+      setdiff(unique(as.character(x[post & !is.na(x)])), unique(as.character(x[pre & !is.na(x)])))
+    } else character(0)
+    status <- if (is.na(nm_post) || nm_post == 0 || min_w == 0) "drop" else "identical"
+    note <- c(
+      if (!is.na(nm_post) && nm_post == 0) "not asked after Q8A was discontinued",
+      if (!is.na(min_w) && nm_post > 0 && min_w == 0) "absent in at least one post wave",
+      if (status == "identical" && abs(nm_post - nm_pre) > 0.25) "response rate changed by >25pp: check routing/wording",
+      if (length(new_lv) > 0) "new answer categories after: check wording/coding",
+      if (status == "identical") "provisional: verify against questionnaires"
+    )
+    tibble(variable = v, nonmiss_pre = nm_pre, nonmiss_post = nm_post,
+           min_nonmiss_post_wave = min_w,
+           new_levels_post = paste(new_lv, collapse = "; "),
+           suggested_status = status, note = paste(note, collapse = " | "))
+  }))
+}
+
+# Combine automatic suggestion with the manual mapping file (manual wins)
+resolve_question_status <- function(avail, path_map) {
+  manual <- if (!is.null(path_map) && nzchar(path_map) && file.exists(path_map)) {
+    readr::read_csv(path_map, show_col_types = FALSE, col_types = readr::cols(.default = "c"))
+  } else tibble(variable = character(), status = character(), note = character())
+  bad <- setdiff(na.omit(manual$status), c("identical", "recode", "drop"))
+  if (length(bad)) stop("question_mapping: invalid status values: ", paste(bad, collapse = ", "))
+  avail %>%
+    left_join(manual %>% select(variable, manual_status = status, manual_note = note),
+              by = "variable") %>%
+    mutate(status = coalesce(manual_status, suggested_status),
+           status_source = ifelse(is.na(manual_status), "auto", "manual"))
+}
+
+# Recodes for questions with status "recode" in the mapping file.
+# Applied to ALL rows (before and after) so that the coding is identical.
+# Example:
+#   df <- df %>% mutate(q_example = forcats::fct_collapse(q_example, "1" = c("1", "1b")))
+harmonise_common <- function(df) {
+  df
 }
 
 # Option C missingness-informativeness test (categorical target)
@@ -447,19 +557,44 @@ id_vars    <- c("permid", "wave_agg", "d0")
 target_var <- "q8a"
 leak_vars  <- c("q8a")
 
+# Change A1: waves with Q8A asked = up to the last wave with any observed Q8A
+last_q8a_wave <- max(dataset_A$wave_agg[!is.na(dataset_A$q8a)])
+cat("Last wave with Q8A asked:", last_q8a_wave, "\n")
+
+# Availability table (computed before any dropping, for documentation)
+avail_vars <- setdiff(names(dataset_A), c(id_vars, leak_vars, TIME_VARS))
+q_status   <- resolve_question_status(
+  question_availability(dataset_A, avail_vars, last_q8a_wave),
+  path_question_map
+)
+safe_write(readr::write_csv, q_status, path_out_question_auto)
+cat("Question availability | identical:", sum(q_status$status == "identical"),
+    "| recode:", sum(q_status$status == "recode"),
+    "| drop:", sum(q_status$status == "drop"), "\n")
+
+if (FEATURE_SET == "common") {
+  common_drop <- q_status$variable[q_status$status == "drop"]
+  dataset_A   <- harmonise_common(dataset_A) %>% select(-any_of(common_drop))
+  cat("FEATURE_SET = common | dropped", length(common_drop),
+      "questions not comparable after Q8A was discontinued\n")
+}
+
 hard_drop <- names(which(colMeans(is.na(dataset_A)) > 0.90))
+hard_drop <- setdiff(hard_drop, c(id_vars, leak_vars))
 dataset_A <- dataset_A %>% select(-all_of(hard_drop))
 
-candidate_vars <- setdiff(names(dataset_A), c(id_vars, leak_vars))
+# Change B1: time indices are never screened in as predictors
+candidate_vars <- setdiff(names(dataset_A), c(id_vars, leak_vars, TIME_VARS))
 vars_to_keep   <- candidate_vars[
   sapply(candidate_vars, function(v) missingness_informative(dataset_A, v, target_var))
 ]
 vars_to_keep <- union(vars_to_keep, intersect("q7a_a", names(dataset_A)))
+if (USE_TIME_FEATURES) vars_to_keep <- union(vars_to_keep, intersect(c("wave", "orig_wave"), names(dataset_A)))
 
 dataset_A <- dataset_A %>%
   select(all_of(c(id_vars, target_var, vars_to_keep)))
 
-pred_cols <- setdiff(names(dataset_A), c(id_vars, leak_vars))
+pred_cols <- setdiff(names(dataset_A), c(id_vars, leak_vars, TIME_VARS))
 dataset_A <- dataset_A %>%
   mutate(across(all_of(pred_cols),
                 ~ if (is.factor(.x)) forcats::fct_explicit_na(.x, "MISSING") else .x))
@@ -479,8 +614,16 @@ y_ord_factor   <- factor(y_factor, levels = y_levels, ordered = TRUE)
 y_testable_int <- as.integer(y_ord_factor)
 y_testable_cls <- y_testable_int - 1L
 
-X_all         <- model_df %>% select(-all_of(c("permid", leak_vars)))
+# Change B1: wave_agg kept only if USE_TIME_FEATURES (thesis); d0 stays as predictor
+drop_cols     <- c("permid", leak_vars, if (!USE_TIME_FEATURES) "wave_agg")
+X_all         <- model_df %>% select(-all_of(drop_cols))
 feature_names <- names(X_all)
+stopifnot(USE_TIME_FEATURES || !any(TIME_VARS %in% feature_names))
+safe_write(readr::write_csv,
+           tibble(feature = feature_names,
+                  type = ifelse(sapply(X_all, function(x) is.factor(x) || is.character(x)),
+                                "categorical", "numeric")),
+           path_out_features)
 cat_features  <- which(sapply(X_all, function(x) is.factor(x) || is.character(x))) - 1L
 
 cat("Step 4 completed | Observed rows:", nrow(model_df),
@@ -606,6 +749,14 @@ diag_model <- catboost.train(train_pool, test_pool, params = diag_params)
 
 probs_test <- catboost.predict(diag_model, test_pool, prediction_type = "Probability")
 probs_test <- correct_probs(probs_test, w_map, n_classes)   # change C1 (no-op unless "corrected")
+
+# Change A2: export holdout probabilities for the cross-model comparison
+holdout_probs_tbl <- bind_cols(
+  model_df[test_idx, c("permid", "wave_agg", "d0")],
+  tibble(q8a_true_int = y_test_int),
+  as.data.frame(probs_test) %>% setNames(paste0("p_", seq_len(n_classes)))
+) %>% mutate(model = FEATURE_SET)
+safe_write(write_dta, holdout_probs_tbl, path_out_holdout_probs)
 
 # Argmax labels: used ONLY for individual-level accuracy metrics (accuracy, QWK, F1,
 # tail risk). Aggregate/distributional metrics use the probabilities (change C2).
@@ -920,8 +1071,17 @@ cat(sprintf("Bias median (€) : %.1f\n", metrics_gap_b$bias_median))
 # BLOCK 9 — Probabilistic imputation on FULL dataset_A
 # ==============================================================================
 q8a_was_missing <- is.na(dataset_A$q8a)
-miss_idx        <- which(q8a_was_missing)
+# Change A1: each model imputes only its own rows
+in_window <- dataset_A$wave_agg <= last_q8a_wave
+impute_rows <- switch(FEATURE_SET,
+  full   = q8a_was_missing &  in_window,
+  common = q8a_was_missing & !in_window,
+  legacy = q8a_was_missing
+)
+miss_idx        <- which(impute_rows)
 q8a_imputed_chr <- as.character(dataset_A$q8a)
+cat("Block 9 | FEATURE_SET =", FEATURE_SET, "| rows imputed:", length(miss_idx),
+    "| missing rows left to the other model:", sum(q8a_was_missing) - length(miss_idx), "\n")
 
 if (length(miss_idx) > 0) {
   X_miss    <- dataset_A[miss_idx, feature_names, drop = FALSE]
@@ -940,7 +1100,12 @@ dataset_A <- dataset_A %>%
   mutate(
     q8a          = factor(as.character(q8a), levels = y_levels, ordered = TRUE),
     q8a_imputed  = factor(q8a_imputed_chr,   levels = y_levels, ordered = TRUE),
-    q8a_imp_flag = ifelse(q8a_was_missing, 1L, 0L)
+    q8a_imp_flag = ifelse(q8a_was_missing, 1L, 0L),
+    q8a_source   = case_when(
+      !q8a_was_missing    ~ "observed",
+      impute_rows         ~ paste0("imputed_", FEATURE_SET),
+      TRUE                ~ NA_character_      # left to the other model
+    )
   )
 
 # ==============================================================================
@@ -950,8 +1115,10 @@ q8a_mid_tbl <- dataset_A %>%
   transmute(
     permid,
     wave_agg,
+    q8a_bin       = as.character(q8a_imputed),
     q8a_midpoints = as.numeric(MIDPOINTS_MAP[as.character(q8a_imputed)]),
-    q8a_imp_flag  = q8a_imp_flag
+    q8a_imp_flag  = q8a_imp_flag,
+    q8a_source    = q8a_source
   )
 
 dataset_general <- dat_agg %>%
@@ -974,6 +1141,9 @@ test_waves_label <- paste(test_waves, collapse = ", ")
 
 metrics_tbl <- tribble(
   ~section, ~metric, ~value,
+  "Setup", "Feature set (model)",    FEATURE_SET,
+  "Setup", "Time indices as predictors", as.character(USE_TIME_FEATURES),
+  "Setup", "N predictors",           as.character(length(feature_names)),
   "Setup", "Holdout waves",          test_waves_label,
   "Setup", "N holdout observations", as.character(length(test_idx)),
   
